@@ -9,39 +9,126 @@ const getRequestYear = (req) =>
 	req.year || req.headers["x-year"] || process.env.YEAR;
 
 exports.addReceive = catchAsync(async (req, res, next) => {
+	if (!Array.isArray(req.body.added) || req.body.added.length === 0) {
+		return next(
+			new AppError("يرجى اختيار كشوفات مستحقات صالحة وعدم تكرارها", 400),
+		);
+	}
+
+	const rawIds = req.body.added.map((el) => Number(el?.dueList_id));
+	const hasInvalidId = rawIds.some((id) => !Number.isInteger(id) || id <= 0);
+	const listIds = [...new Set(rawIds)];
+	if (hasInvalidId || listIds.length !== rawIds.length) {
+		return next(
+			new AppError("يرجى اختيار كشوفات مستحقات صالحة وعدم تكرارها", 400),
+		);
+	}
+
 	try {
 		let receive;
 		await req.db.transaction(async (t) => {
 			const year = getRequestYear(req);
 			const ReceiveModel = getModel(year, "receive");
 			const DuesListModel = getModel(year, "duesList");
+			const DueModel = getModel(year, "due");
+
+			const lists = await DuesListModel.findAll({
+				where: { id: { [Op.in]: listIds } },
+				raw: true,
+				transaction: t,
+			});
+			if (lists.length !== listIds.length) {
+				throw new AppError("أحد كشوفات المستحقات المحددة غير موجود", 404);
+			}
+
+			const invalidList = lists.find(
+				(list) => list.state !== "تمت المراجعة" || list.receive_id !== null,
+			);
+			if (invalidList) {
+				throw new AppError(
+					"لا يمكن إنشاء سند استلام إلا لكشوفات حالتها (تمت المراجعة) ولم يتم استلام مبلغها مسبقاً",
+					400,
+				);
+			}
+
+			const paidCount = await DueModel.count({
+				where: {
+					dues_list_id: { [Op.in]: listIds },
+					pay_id: { [Op.ne]: null },
+				},
+				transaction: t,
+			});
+			if (paidCount > 0) {
+				throw new AppError(
+					"لا يمكن إنشاء سند استلام لوجود مستحقات مصروفة مرتبطة بأحد الكشوفات المحددة",
+					400,
+				);
+			}
+
+			const dues = await DueModel.findAll({
+				where: { dues_list_id: { [Op.in]: listIds } },
+				attributes: ["amount", "tax"],
+				raw: true,
+				transaction: t,
+			});
+			if (dues.length === 0) {
+				throw new AppError(
+					"لا يمكن إنشاء سند استلام لكشوفات لا تحتوي على مستحقات",
+					400,
+				);
+			}
+
+			const round2 = (n) => Math.round((Number(n) + Number.EPSILON) * 100) / 100;
+			const totalAmount = round2(
+				dues.reduce((sum, d) => sum + (Number(d.amount) || 0), 0),
+			);
+			const totalTax = round2(
+				dues.reduce((sum, d) => sum + (Number(d.tax) || 0), 0),
+			);
+			const totalNet = round2(totalAmount - totalTax);
+
 			receive = await ReceiveModel.create(
 				{
 					money_from: req.body.from,
-					net_amount: req.body.net_amount,
-					amount: req.body.amount,
-					tax: req.body.tax,
+					net_amount: totalNet,
+					amount: totalAmount,
+					tax: totalTax,
 					type: req.body.type,
-					check_number: req.body.checkNumber,
+					check_number: req.body.checkNumber ?? req.body.check_number ?? null,
 					date: req.body.date,
 				},
 				{ transaction: t, raw: true },
 			);
 
-			await DuesListModel.update(
+			const [updatedCount] = await DuesListModel.update(
 				{ receive_id: receive.id, state: "قابل للدفع" },
 				{
-					where: { id: req.body.added.map((el) => el.dueList_id) },
+					where: {
+						id: { [Op.in]: listIds },
+						state: "تمت المراجعة",
+						receive_id: null,
+					},
 					transaction: t,
 				},
 			);
+			if (updatedCount !== listIds.length) {
+				throw new AppError(
+					"تغيّرت حالة أحد الكشوفات أثناء الحفظ، يرجى تحديث الصفحة والمحاولة مرة أخرى",
+					409,
+				);
+			}
 		});
 		res.status(200).json({
 			state: "success",
 			receive,
 		});
 	} catch (error) {
-		return next(new AppError(error, 500));
+		if (error instanceof AppError) {
+			return next(error);
+		}
+		return next(
+			new AppError(error.message || "حدث خطأ أثناء إنشاء سند الاستلام", 500),
+		);
 	}
 });
 // exports.addMultiReceives = catchAsync(async (req, res, next) => {
