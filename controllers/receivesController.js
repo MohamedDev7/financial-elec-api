@@ -87,6 +87,34 @@ exports.addReceive = catchAsync(async (req, res, next) => {
 			);
 			const totalNet = round2(totalAmount - totalTax);
 
+			const parseOptionalAmount = (val) => {
+				if (val === undefined || val === null || val === "") return null;
+				const num = Number(val);
+				return Number.isFinite(num) ? round2(num) : NaN;
+			};
+			const clientAmount = parseOptionalAmount(req.body.amount);
+			const clientTax = parseOptionalAmount(req.body.tax);
+			const clientNet = parseOptionalAmount(req.body.net_amount);
+			const TOLERANCE = 0.01;
+			const hasMismatch =
+				(clientAmount !== null &&
+					(!Number.isFinite(clientAmount) ||
+						Math.abs(clientAmount - totalAmount) > TOLERANCE)) ||
+				(clientTax !== null &&
+					(!Number.isFinite(clientTax) ||
+						Math.abs(clientTax - totalTax) > TOLERANCE)) ||
+				(clientNet !== null &&
+					(!Number.isFinite(clientNet) ||
+						Math.abs(clientNet - totalNet) > TOLERANCE));
+			if (hasMismatch) {
+				const displayedClientNet =
+					clientNet !== null && Number.isFinite(clientNet) ? clientNet : "-";
+				throw new AppError(
+					`لا يمكن حفظ سند الاستلام لعدم تطابق المبلغ مع مجموع الكشوفات الفعلي (المُرسل صافي: ${displayedClientNet}، الفعلي صافي: ${totalNet}). يرجى تحديث الصفحة والمراجعة`,
+					400,
+				);
+			}
+
 			receive = await ReceiveModel.create(
 				{
 					money_from: req.body.from,
