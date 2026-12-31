@@ -5,13 +5,16 @@ const { Op } = require("sequelize");
 
 const { getModel } = require("../utils/modelSelect");
 
+const getRequestYear = (req) =>
+	req.year || req.headers["x-year"] || process.env.YEAR;
+
 exports.addReceive = catchAsync(async (req, res, next) => {
 	try {
 		let receive;
 		await req.db.transaction(async (t) => {
-			const ReceiveModel = getModel(req.headers["x-year"], "receive");
-			const DuesListModel = getModel(req.headers["x-year"], "duesList");
-			const DueModel = getModel(req.headers["x-year"], "due");
+			const year = getRequestYear(req);
+			const ReceiveModel = getModel(year, "receive");
+			const DuesListModel = getModel(year, "duesList");
 			receive = await ReceiveModel.create(
 				{
 					money_from: req.body.from,
@@ -22,7 +25,7 @@ exports.addReceive = catchAsync(async (req, res, next) => {
 					check_number: req.body.checkNumber,
 					date: req.body.date,
 				},
-				{ transaction: t, raw: true }
+				{ transaction: t, raw: true },
 			);
 
 			await DuesListModel.update(
@@ -30,14 +33,7 @@ exports.addReceive = catchAsync(async (req, res, next) => {
 				{
 					where: { id: req.body.added.map((el) => el.dueList_id) },
 					transaction: t,
-				}
-			);
-			await DueModel.update(
-				{ state: "قابل للدفع" },
-				{
-					where: { dues_list_id: req.body.added.map((el) => el.dueList_id) },
-					transaction: t,
-				}
+				},
 			);
 		});
 		res.status(200).json({
@@ -94,7 +90,7 @@ exports.addReceive = catchAsync(async (req, res, next) => {
 // 	}
 // });
 exports.getAllReceives = catchAsync(async (req, res, next) => {
-	const ReceiveModel = getModel(req.headers["x-year"], "receive");
+	const ReceiveModel = getModel(getRequestYear(req), "receive");
 	const page = Number(req.query.page) || 0;
 	const limit = Number(req.query.limit) || 0;
 	let receives = [];
@@ -119,8 +115,9 @@ exports.getAllReceives = catchAsync(async (req, res, next) => {
 	});
 });
 exports.getReceiveById = catchAsync(async (req, res, next) => {
-	const ReceiveModel = getModel(req.headers["x-year"], "receive");
-	const DuesListModel = getModel(req.headers["x-year"], "duesList");
+	const year = getRequestYear(req);
+	const ReceiveModel = getModel(year, "receive");
+	const DuesListModel = getModel(year, "duesList");
 	const receive = await ReceiveModel.findByPk(req.params.id, { raw: true });
 	let duesLists = [];
 	if (receive) {
@@ -138,9 +135,10 @@ exports.getReceiveById = catchAsync(async (req, res, next) => {
 	});
 });
 exports.deleteReceives = catchAsync(async (req, res, next) => {
-	const ReceiveModel = getModel(req.headers["x-year"], "receive");
-	const DuesListModel = getModel(req.headers["x-year"], "duesList");
-	const DueModel = getModel(req.headers["x-year"], "due");
+	const year = getRequestYear(req);
+	const ReceiveModel = getModel(year, "receive");
+	const DuesListModel = getModel(year, "duesList");
+	const DueModel = getModel(year, "due");
 	try {
 		await req.db.transaction(async (t) => {
 			const duesLists = await DuesListModel.findAll({
@@ -164,23 +162,17 @@ exports.deleteReceives = catchAsync(async (req, res, next) => {
 				transaction: t,
 			});
 			if (dues.length > 0) {
-				return next(
-					new AppError("لا يمكن حذف السند بسبب صرف المستحقات المرتبطة به", 500)
+				throw new AppError(
+					"لا يمكن حذف السند بسبب صرف المستحقات المرتبطة به",
+					400,
 				);
 			}
 			await DuesListModel.update(
-				{ state: "تمت المراجعة" },
+				{ state: "تمت المراجعة", receive_id: null },
 				{
 					where: { id: { [Op.in]: duesLists.map((el) => el.id) } },
 					transaction: t,
-				}
-			);
-			await DueModel.update(
-				{ state: "تمت المراجعة" },
-				{
-					where: { dues_list_id: { [Op.in]: duesLists.map((el) => el.id) } },
-					transaction: t,
-				}
+				},
 			);
 			await ReceiveModel.destroy({
 				where: {
@@ -196,6 +188,9 @@ exports.deleteReceives = catchAsync(async (req, res, next) => {
 			state: "success",
 		});
 	} catch (error) {
+		if (error instanceof AppError) {
+			return next(error);
+		}
 		return next(new AppError(error.message, 500));
 	}
 });

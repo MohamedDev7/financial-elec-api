@@ -4,11 +4,14 @@ const { fn, col, literal, Op, where, Sequelize } = require("sequelize");
 const { getModel } = require("../utils/modelSelect");
 const { raw } = require("mysql");
 
+const getRequestYear = (req) =>
+	req.year || req.headers["x-year"] || process.env.YEAR;
+
 exports.getAllDuesLists = catchAsync(async (req, res, next) => {
 	try {
-		const DuesListModel = getModel(req.headers["x-year"], "duesList");
-		const DueModel = getModel(req.headers["x-year"], "due");
-		const DepartmentModel = getModel(req.headers["x-year"], "department");
+		const DuesListModel = getModel(getRequestYear(req), "duesList");
+		const DueModel = getModel(getRequestYear(req), "due");
+		const DepartmentModel = getModel(getRequestYear(req), "department");
 		const userTypes = req.DueTypes.map((el) => el.name);
 		const duesTypes = req.query.type
 			? req.query.type.split(",").filter((s) => s.length > 0)
@@ -135,12 +138,13 @@ exports.getAllDuesLists = catchAsync(async (req, res, next) => {
 	}
 });
 exports.getDuesList = catchAsync(async (req, res, next) => {
-	const DuesListModel = getModel(req.headers["x-year"], "duesList");
-	const DueModel = getModel(req.headers["x-year"], "due");
-	const JobTitleModel = getModel(req.headers["x-year"], "jobTitle");
-	const JobTypeModel = getModel(req.headers["x-year"], "jobType");
-	const JobDegreeModel = getModel(req.headers["x-year"], "jobDegree");
-	const BeneficiaryModel = getModel(req.headers["x-year"], "beneficiary");
+	const year = getRequestYear(req);
+	const DuesListModel = getModel(year, "duesList");
+	const DueModel = getModel(year, "due");
+	const JobTitleModel = getModel(year, "jobTitle");
+	const JobTypeModel = getModel(year, "jobType");
+	const JobDegreeModel = getModel(year, "jobDegree");
+	const BeneficiaryModel = getModel(year, "beneficiary");
 
 	const duesList = await DuesListModel.findByPk(req.params.id, {
 		raw: true,
@@ -177,10 +181,11 @@ exports.getDuesList = catchAsync(async (req, res, next) => {
 exports.addDuesList = catchAsync(async (req, res, next) => {
 	try {
 		await req.db.transaction(async (t) => {
-			const DuesListModel = getModel(req.headers["x-year"], "duesList");
-			const DueModel = getModel(req.headers["x-year"], "due");
-			const DepartmentModel = getModel(req.headers["x-year"], "department");
-			const JobTitleModel = getModel(req.headers["x-year"], "jobTitle");
+			const year = getRequestYear(req);
+			const DuesListModel = getModel(year, "duesList");
+			const DueModel = getModel(year, "due");
+			const DepartmentModel = getModel(year, "department");
+			const JobTitleModel = getModel(year, "jobTitle");
 			const departments = await DepartmentModel.findAll({
 				raw: true,
 			});
@@ -325,30 +330,53 @@ exports.addDuesList = catchAsync(async (req, res, next) => {
 exports.updateDuesListState = catchAsync(async (req, res, next) => {
 	try {
 		await req.db.transaction(async (t) => {
-			const DuesListModel = getModel(req.headers["x-year"], "duesList");
-			const DueModel = getModel(req.headers["x-year"], "due");
-			const PayModel = getModel(req.headers["x-year"], "pay");
+			const year = getRequestYear(req);
+			const DuesListModel = getModel(year, "duesList");
+			const DueModel = getModel(year, "due");
+			const PayModel = getModel(year, "pay");
 
 			if (
 				req.body.state === "تحت المراجعة" ||
 				req.body.state === "تمت المراجعة"
 			) {
+				const protectedLists = await DuesListModel.findAll({
+					where: {
+						id: {
+							[Op.in]: req.body.duesLists,
+						},
+						[Op.or]: [
+							{ state: { [Op.in]: ["قابل للدفع", "مغلق"] } },
+							{ receive_id: { [Op.ne]: null } },
+						],
+					},
+					transaction: t,
+				});
+				if (protectedLists.length > 0) {
+					throw new AppError(
+						"لا يمكن إرجاع كشف تم استلام مبلغه أو إغلاقه إلى (تحت المراجعة) أو (تمت المراجعة)",
+						400
+					);
+				}
+				const paidCount = await DueModel.count({
+					where: {
+						dues_list_id: {
+							[Op.in]: req.body.duesLists,
+						},
+						pay_id: { [Op.ne]: null },
+					},
+					transaction: t,
+				});
+				if (paidCount > 0) {
+					throw new AppError(
+						"لا يمكن تغيير حالة كشف لوجود مستحقات مصروفة مرتبطة به",
+						400
+					);
+				}
 				await DuesListModel.update(
 					{ state: req.body.state },
 					{
 						where: {
 							id: {
-								[Op.in]: req.body.duesLists,
-							},
-						},
-						transaction: t,
-					}
-				);
-				await DueModel.update(
-					{ state: req.body.state },
-					{
-						where: {
-							dues_list_id: {
 								[Op.in]: req.body.duesLists,
 							},
 						},
@@ -382,17 +410,6 @@ exports.updateDuesListState = catchAsync(async (req, res, next) => {
 						transaction: t,
 					}
 				);
-				await DueModel.update(
-					{ state: req.body.state },
-					{
-						where: {
-							dues_list_id: {
-								[Op.in]: req.body.duesLists,
-							},
-						},
-						transaction: t,
-					}
-				);
 			} else if (req.body.state === "مغلق") {
 				const dues = await DueModel.findAll({
 					where: {
@@ -410,7 +427,9 @@ exports.updateDuesListState = catchAsync(async (req, res, next) => {
 						500
 					);
 				} else {
-					const paysIds = dues.map((el) => el.pay_id);
+					const paysIds = [
+						...new Set(dues.map((el) => el.pay_id).filter(Boolean)),
+					];
 					await DuesListModel.update(
 						{ state: req.body.state },
 						{
@@ -422,28 +441,19 @@ exports.updateDuesListState = catchAsync(async (req, res, next) => {
 							transaction: t,
 						}
 					);
-					await DueModel.update(
-						{ state: req.body.state },
-						{
-							where: {
-								dues_list_id: {
-									[Op.in]: req.body.duesLists,
+					if (paysIds.length > 0) {
+						await PayModel.update(
+							{ is_closed: 1 },
+							{
+								where: {
+									id: {
+										[Op.in]: paysIds,
+									},
 								},
-							},
-							transaction: t,
-						}
-					);
-					await PayModel.update(
-						{ is_closed: 1 },
-						{
-							where: {
-								id: {
-									[Op.in]: paysIds,
-								},
-							},
-							transaction: t,
-						}
-					);
+								transaction: t,
+							}
+						);
+					}
 				}
 			}
 		});
@@ -465,8 +475,9 @@ exports.approveDuesList = catchAsync(async (req, res, next) => {
 	const transaction = await req.db.transaction();
 
 	try {
-		const DuesListModel = getModel(req.headers["x-year"], "duesList");
-		const DueModel = getModel(req.headers["x-year"], "due");
+		const year = getRequestYear(req);
+		const DuesListModel = getModel(year, "duesList");
+		const DueModel = getModel(year, "due");
 
 		await DuesListModel.update(
 			{ is_approved: req.body.approve },
@@ -506,10 +517,33 @@ exports.approveDuesList = catchAsync(async (req, res, next) => {
 exports.updateDuesList = catchAsync(async (req, res, next) => {
 	try {
 		await req.db.transaction(async (t) => {
-			const DuesListModel = getModel(req.headers["x-year"], "duesList");
-			const DueModel = getModel(req.headers["x-year"], "due");
-			const DepartmentModel = getModel(req.headers["x-year"], "department");
-			const JobTitleModel = getModel(req.headers["x-year"], "jobTitle");
+			const year = getRequestYear(req);
+			const DuesListModel = getModel(year, "duesList");
+			const DueModel = getModel(year, "due");
+			const existingDuesList = await DuesListModel.findByPk(req.params.id, {
+				transaction: t,
+			});
+			if (!existingDuesList) {
+				throw new AppError("كشف المستحقات غير موجود", 404);
+			}
+			if (existingDuesList.state !== "تحت المراجعة") {
+				throw new AppError("لا يمكن تعديل هذا الكشف إلا إذا كانت حالته (تحت المراجعة)", 400);
+			}
+			if (existingDuesList.receive_id !== null) {
+				throw new AppError("لا يمكن تعديل كشف مرتبط بسند استلام", 400);
+			}
+			const paidCount = await DueModel.count({
+				where: {
+					dues_list_id: req.params.id,
+					pay_id: { [Op.ne]: null },
+				},
+				transaction: t,
+			});
+			if (paidCount > 0) {
+				throw new AppError("لا يمكن تعديل كشف لوجود مستحقات مصروفة مرتبطة به", 400);
+			}
+			const DepartmentModel = getModel(year, "department");
+			const JobTitleModel = getModel(year, "jobTitle");
 			const departments = await DepartmentModel.findAll({
 				raw: true,
 			});
@@ -669,20 +703,75 @@ exports.updateDuesList = catchAsync(async (req, res, next) => {
 });
 
 exports.deleteDueList = catchAsync(async (req, res, next) => {
-	const DuesListModel = getModel(req.headers["x-year"], "duesList");
-	const ids = req.query.ids.split(",");
-	await DuesListModel.destroy({
-		where: { id: { [Op.in]: ids } },
-	});
+	const ids = String(req.query.ids || "")
+		.split(",")
+		.map((id) => id.trim())
+		.filter(Boolean);
+	if (!ids.length) {
+		return next(new AppError("يرجى تحديد كشف واحد على الأقل للحذف", 400));
+	}
 
-	res.status(200).json({
-		state: "success",
-	});
+	try {
+		await req.db.transaction(async (t) => {
+			const year = getRequestYear(req);
+			const DuesListModel = getModel(year, "duesList");
+			const DueModel = getModel(year, "due");
+
+			const lists = await DuesListModel.findAll({
+				where: { id: { [Op.in]: ids } },
+				raw: true,
+				transaction: t,
+			});
+			const invalidList = lists.find(
+				(list) => list.state !== "تحت المراجعة" || list.receive_id !== null
+			);
+			if (invalidList) {
+				throw new AppError(
+					"لا يمكن حذف كشف مستحقات إلا إذا كانت حالته (تحت المراجعة) ولم يتم استلام مبلغه",
+					400
+				);
+			}
+
+			const paidCount = await DueModel.count({
+				where: {
+					dues_list_id: { [Op.in]: ids },
+					pay_id: { [Op.ne]: null },
+				},
+				transaction: t,
+			});
+			if (paidCount > 0) {
+				throw new AppError(
+					"لا يمكن حذف كشف مستحقات لوجود مستحقات مصروفة مرتبطة به",
+					400
+				);
+			}
+
+			await DueModel.destroy({
+				where: { dues_list_id: { [Op.in]: ids } },
+				transaction: t,
+			});
+			await DuesListModel.destroy({
+				where: { id: { [Op.in]: ids } },
+				transaction: t,
+			});
+		});
+
+		res.status(200).json({
+			state: "success",
+		});
+	} catch (error) {
+		if (error instanceof AppError) {
+			return next(error);
+		}
+		return next(
+			new AppError(error.message || "حدث خطأ أثناء حذف كشف المستحقات", 500)
+		);
+	}
 });
 exports.updateDuesListSentState = catchAsync(async (req, res, next) => {
 	try {
 		await req.db.transaction(async (t) => {
-			const DuesListModel = getModel(req.headers["x-year"], "duesList");
+			const DuesListModel = getModel(getRequestYear(req), "duesList");
 
 			await DuesListModel.update(
 				{ message_sent: 1 },

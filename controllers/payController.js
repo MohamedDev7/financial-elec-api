@@ -3,9 +3,14 @@ const AppError = require("../utils/appError");
 const { Op } = require("sequelize");
 const { getModel } = require("../utils/modelSelect");
 
+const getRequestYear = (req) =>
+	req.year || req.headers["x-year"] || process.env.YEAR;
+
 exports.addPay = catchAsync(async (req, res, next) => {
-	const PayModel = getModel(req.headers["x-year"], "pay");
-	const DueModel = getModel(req.headers["x-year"], "due");
+	const year = getRequestYear(req);
+	const PayModel = getModel(year, "pay");
+	const DueModel = getModel(year, "due");
+	const DuesListModel = getModel(year, "duesList");
 
 	const data = await req.db.transaction(async (t) => {
 		const checkDuse = await DueModel.findOne({
@@ -18,7 +23,7 @@ exports.addPay = catchAsync(async (req, res, next) => {
 		if (checkDuse) {
 			throw new AppError(
 				"لا يمكن صرف المستحقات اكثر من مرة، الرجاء التحقق من المستحقات المحددة",
-				400
+				400,
 			);
 		}
 		let total = 0;
@@ -46,7 +51,7 @@ exports.addPay = catchAsync(async (req, res, next) => {
 				is_list: req.body.is_list,
 				net_amount: req.body.net_amount,
 			},
-			{ transaction: t }
+			{ transaction: t },
 		);
 		await DueModel.update(
 			{
@@ -56,8 +61,64 @@ exports.addPay = catchAsync(async (req, res, next) => {
 			{
 				where: { id: { [Op.in]: duesIds } },
 				transaction: t,
-			}
+			},
 		);
+
+		// Check if any affected dues list now has all its dues paid, and close it automatically if so
+		const affectedDues = await DueModel.findAll({
+			where: { id: { [Op.in]: duesIds } },
+			attributes: ["dues_list_id"],
+			raw: true,
+			transaction: t,
+		});
+
+		const affectedListIds = [
+			...new Set(affectedDues.map((d) => d.dues_list_id).filter(Boolean)),
+		];
+
+		for (const listId of affectedListIds) {
+			const remainingUnpaidCount = await DueModel.count({
+				where: {
+					dues_list_id: listId,
+					pay_id: null,
+				},
+				transaction: t,
+			});
+
+			if (remainingUnpaidCount === 0) {
+				// 1. Close the dues list
+				await DuesListModel.update(
+					{ state: "مغلق" },
+					{
+						where: { id: listId },
+						transaction: t,
+					},
+				);
+
+				// 2. Mark all payment vouchers associated with this list as closed
+				const allListDues = await DueModel.findAll({
+					where: { dues_list_id: listId },
+					attributes: ["pay_id"],
+					raw: true,
+					transaction: t,
+				});
+
+				const listPayIds = [
+					...new Set(allListDues.map((d) => d.pay_id).filter(Boolean)),
+				];
+
+				if (listPayIds.length > 0) {
+					await PayModel.update(
+						{ is_closed: 1 },
+						{
+							where: { id: { [Op.in]: listPayIds } },
+							transaction: t,
+						},
+					);
+				}
+			}
+		}
+
 		return await PayModel.findByPk(pay.id, { transaction: t });
 	});
 	res.status(200).json({
@@ -67,7 +128,7 @@ exports.addPay = catchAsync(async (req, res, next) => {
 });
 
 exports.getAllPays = catchAsync(async (req, res, next) => {
-	const PayModel = getModel(req.headers["x-year"], "pay");
+	const PayModel = getModel(getRequestYear(req), "pay");
 	const whereConditions = {};
 
 	if (req.query.name)
@@ -99,12 +160,13 @@ exports.getAllPays = catchAsync(async (req, res, next) => {
 	});
 });
 exports.getPay = catchAsync(async (req, res, next) => {
-	const PayModel = getModel(req.headers["x-year"], "pay");
-	const DueModel = getModel(req.headers["x-year"], "due");
-	const BeneficiaryModel = getModel(req.headers["x-year"], "beneficiary");
-	const DepartmentModel = getModel(req.headers["x-year"], "department");
+	const year = getRequestYear(req);
+	const PayModel = getModel(year, "pay");
+	const DueModel = getModel(year, "due");
+	const BeneficiaryModel = getModel(year, "beneficiary");
+	const DepartmentModel = getModel(year, "department");
 
-	const DuesListModel = getModel(req.headers["x-year"], "duesList");
+	const DuesListModel = getModel(year, "duesList");
 
 	const pay = await PayModel.findByPk(req.params.id, {
 		raw: true,
@@ -139,14 +201,18 @@ exports.getPay = catchAsync(async (req, res, next) => {
 	});
 });
 exports.deletePay = catchAsync(async (req, res, next) => {
-	const PayModel = getModel(req.headers["x-year"], "pay");
-	const DueModel = getModel(req.headers["x-year"], "due");
+	const year = getRequestYear(req);
+	const PayModel = getModel(year, "pay");
+	const DueModel = getModel(year, "due");
 
 	try {
 		await req.db.transaction(async (t) => {
 			const pay = await PayModel.findByPk(req.params.id, { transaction: t });
-			if (pay.is_closed) {
-				return next(new AppError("لا يمكن حذف سند صرف مغلق", 404));
+			if (!pay) {
+				throw new AppError("سند الصرف غير موجود", 404);
+			}
+			if (Number(pay.is_closed)) {
+				throw new AppError("لا يمكن حذف سند صرف مغلق", 400);
 			}
 			await PayModel.destroy({
 				where: { id: req.params.id },
@@ -154,20 +220,22 @@ exports.deletePay = catchAsync(async (req, res, next) => {
 			});
 			await DueModel.update(
 				{
-					state: "قابل للدفع",
 					paid_at: null,
 					pay_id: null,
 				},
 				{
 					where: { pay_id: req.params.id },
 					transaction: t,
-				}
+				},
 			);
 		});
 		res.status(200).json({
 			state: "success",
 		});
 	} catch (error) {
+		if (error instanceof AppError) {
+			return next(error);
+		}
 		return next(new AppError(error.message, 500));
 	}
 });
